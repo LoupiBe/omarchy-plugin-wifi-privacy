@@ -5,7 +5,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-USER_HOME="${HOME}"
 
 echo "=== Installing Omarchy Wi-Fi Privacy Plugin ==="
 
@@ -13,6 +12,21 @@ echo "=== Installing Omarchy Wi-Fi Privacy Plugin ==="
 if [[ $EUID -ne 0 ]]; then
   echo "Elevating privileges with sudo to install system rules..."
   exec sudo "$0" "$@"
+fi
+
+# 2. Verify required dependencies and active NetworkManager service
+for cmd in nmcli ip timeout systemctl; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Error: Required command '$cmd' not found. Please install networkmanager, iproute2, and coreutils first." >&2
+    exit 1
+  fi
+done
+
+if ! systemctl is-active --quiet NetworkManager; then
+  echo "Error: NetworkManager service is not active." >&2
+  echo "Enable and start NetworkManager before installing this plugin:" >&2
+  echo "  sudo systemctl enable --now NetworkManager" >&2
+  exit 1
 fi
 
 # Detect calling regular user if run via sudo or pkexec
@@ -61,6 +75,8 @@ if [[ -f /etc/avahi/avahi-daemon.conf ]]; then
     fi
   fi
   systemctl restart avahi-daemon 2>/dev/null || true
+else
+  echo "  Avahi not installed (/etc/avahi/avahi-daemon.conf absent); skipping mDNS hardening."
 fi
 
 echo "[4/5] Installing CLI utility to /usr/local/bin/omarchy-wifi-privacy..."
@@ -80,13 +96,15 @@ else
   chown -R "$TARGET_USER:$TARGET_USER" "$PLUGIN_DEST"
 fi
 
-# Reload NetworkManager to pick up conf.d
+# Enable dispatcher and reload NetworkManager to pick up conf.d
 echo "Reloading NetworkManager..."
+systemctl enable NetworkManager-dispatcher.service 2>/dev/null || true
 systemctl reload NetworkManager 2>/dev/null || true
 
 # Rescan plugins in omarchy-shell
 echo "Rescanning Omarchy shell plugins..."
-su - "$TARGET_USER" -c "omarchy-shell shell rescanPlugins 2>/dev/null || true"
+TARGET_UID=$(id -u "$TARGET_USER")
+su - "$TARGET_USER" -c "XDG_RUNTIME_DIR='/run/user/${TARGET_UID}' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus' omarchy-shell shell rescanPlugins 2>/dev/null || true"
 
 echo ""
 echo "=== Installation Complete! ==="

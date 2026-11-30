@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.loupibe.omarchy-wifi-privacy",
   "name": "Wi-Fi Privacy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Loupi",
   "license": "MIT",
   "description": "MAC address randomization, DHCP hostname cloaking, and Wi-Fi tracking protection for Omarchy.",

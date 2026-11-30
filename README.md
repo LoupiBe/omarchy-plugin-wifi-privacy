@@ -5,6 +5,19 @@
 
 An **anti-tracking and privacy hardening plugin for Omarchy Linux**. It prevents Wi-Fi network operators, routers, and local subnet snoopers from identifying or tracking your machine across locations.
 
+![Wi-Fi Privacy preview](preview.png)
+
+---
+
+## Prerequisites
+
+No separate setup script is required before running `install.sh` — all system configuration is handled by `sudo ./install.sh`. Ensure the following standard packages/services are available (included by default on Omarchy):
+
+- **Omarchy Quattro** (`omarchy-shell` and `omarchy` CLI)
+- **NetworkManager** (`networkmanager` package, with `NetworkManager.service` active)
+- **iproute2** (`ip`) & **coreutils** (`timeout`)
+- **Avahi** (`avahi`, optional — used to suppress local mDNS hostname broadcasts)
+
 ---
 
 ## Features
@@ -43,7 +56,7 @@ graph TD
 
 ## Installation
 
-### Method 1: Git Clone & Installer Script (Recommended for development / reinstall)
+No external pre-install scripts are needed; `sudo ./install.sh` handles all NetworkManager drop-ins, dispatcher hooks, Avahi configuration, CLI installation, and plugin setup in a single step:
 
 ```bash
 git clone https://github.com/LoupiBe/omarchy-plugin-wifi-privacy.git
@@ -56,6 +69,8 @@ Then enable the widget in your bar:
 ```bash
 omarchy bar add io.github.loupibe.omarchy-wifi-privacy --section right
 ```
+
+> **Note**: Because this plugin configures root-owned NetworkManager rules (`/etc/NetworkManager/conf.d/` and `/etc/NetworkManager/dispatcher.d/`), installing via `sudo ./install.sh` is required rather than `omarchy plugin add` alone.
 
 
 
@@ -99,6 +114,7 @@ omarchy-wifi-privacy randomize
 │   ├── 30-wifi-privacy.conf       # NetworkManager global privacy rules
 │   └── 10-dhcp-hostname-privacy.sh # NM dispatcher hook (down) for per-association hostname rotation
 ├── test.js                        # Security & hardening regression test suite
+├── preview.png                    # Marketplace preview screenshot
 ├── .github/
 │   └── workflows/ci.yml          # Automated CI verification workflow
 ├── install.sh                     # Automated system & plugin installer
@@ -117,9 +133,9 @@ This plugin complies with the Omarchy plugin manifest schema and passes `omarchy
 omarchy plugin validate .
 ```
 
-To submit to the Omarchy plugin directory:
+To submit or update the listing in the Omarchy plugin directory:
 1. Ensure the repository is publicly accessible on GitHub: `https://github.com/LoupiBe/omarchy-plugin-wifi-privacy`.
-2. Submit a PR or listing request to the Omarchy plugin registry at [plugins.omarchy.org](https://plugins.omarchy.org/).
+2. Submit a listing or verification update to the Omarchy plugin marketplace at [omarchyplugins.com](https://omarchyplugins.com/).
 
 ---
 

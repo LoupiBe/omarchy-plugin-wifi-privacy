@@ -54,8 +54,9 @@ PLUGIN_DEST="$TARGET_HOME/.config/omarchy/plugins/io.github.loupibe.omarchy-wifi
 rm -rf "$PLUGIN_DEST"
 
 # Remove from bar if present
-su - "$TARGET_USER" -c "omarchy bar remove io.github.loupibe.omarchy-wifi-privacy 2>/dev/null || true"
-su - "$TARGET_USER" -c "omarchy-shell shell rescanPlugins 2>/dev/null || true"
+TARGET_UID=$(id -u "$TARGET_USER")
+su - "$TARGET_USER" -c "XDG_RUNTIME_DIR='/run/user/${TARGET_UID}' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus' omarchy bar remove io.github.loupibe.omarchy-wifi-privacy 2>/dev/null || true"
+su - "$TARGET_USER" -c "XDG_RUNTIME_DIR='/run/user/${TARGET_UID}' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/${TARGET_UID}/bus' omarchy-shell shell rescanPlugins 2>/dev/null || true"
 
 echo ""
 echo "=== Uninstallation Complete! ==="
