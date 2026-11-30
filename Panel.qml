@@ -43,7 +43,9 @@ Panel {
     return false
   }
 
-  // 0-ms fresh data on popup open
+  // 0-ms fresh data on startup and popup open
+  Component.onCompleted: refresh()
+
   onOpenedChanged: {
     if (opened) {
       refresh()
@@ -139,10 +141,10 @@ Panel {
   // Lock-screen battery saver: throttle poll interval while screen is locked
   Timer {
     id: pollTimer
-    interval: (root.bar && root.bar.screenLocked) ? 10000 : (root.refreshIntervalSec * 1000)
+    interval: (root.bar && root.bar.screenLocked) ? Math.max(60000, root.refreshIntervalSec * 1000) : (root.refreshIntervalSec * 1000)
     running: true
     repeat: true
-    onTriggered: if (root.opened) root.refresh()
+    onTriggered: root.refresh()
   }
 
   // Popup panel
@@ -183,9 +185,10 @@ Panel {
             meta: {
               if (!root.privacyStatus) return "Reading status..."
               if (!root.privacyStatus.active) return "Wi-Fi Disconnected"
+              if (root.privacyStatus.is_trusted && root.privacyStatus.is_mac_randomized) return "Trusted (Random MAC until reconnect)"
               if (root.privacyStatus.is_trusted) return "Trusted Network"
               if (root.privacyStatus.is_mac_randomized) return "Identity Cloaked & Protected"
-              return "Connected (Untrusted)"
+              return "Warning: Hardware MAC Exposed"
             }
             foreground: root.foreground
             fontFamily: root.fontFamily
@@ -247,7 +250,10 @@ Panel {
                 textFormat: Text.PlainText
                 text: {
                   if (!root.privacyStatus || !root.privacyStatus.active) return "Inactive"
-                  return root.privacyStatus.is_trusted ? "Trusted (Real MAC)" : "Untrusted (Random MAC)"
+                  if (root.privacyStatus.is_trusted) {
+                    return root.privacyStatus.is_mac_randomized ? "Trusted (Random MAC until reconnect)" : "Trusted (Hardware MAC)"
+                  }
+                  return root.privacyStatus.is_mac_randomized ? "Untrusted (Random MAC)" : "Untrusted (Hardware MAC — Rotate Now)"
                 }
                 color: root.foreground
                 font.family: root.fontFamily
@@ -290,6 +296,28 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
                 font.bold: root.privacyStatus ? root.privacyStatus.is_mac_randomized : false
+              }
+            }
+
+            RowLayout {
+              width: parent.width
+              Text {
+                textFormat: Text.PlainText
+                text: "Hardware MAC:"
+                color: Qt.darker(root.foreground, 1.4)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+              Item { Layout.fillWidth: true }
+              Text {
+                textFormat: Text.PlainText
+                text: {
+                  if (!root.privacyStatus || !root.privacyStatus.hw_mac || root.privacyStatus.hw_mac === "UNKNOWN") return "--"
+                  return root.privacyStatus.hw_mac
+                }
+                color: Qt.darker(root.foreground, 1.2)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
               }
             }
 
@@ -365,7 +393,7 @@ Panel {
               width: parent.width
               text: {
                 if (!root.privacyStatus || !root.privacyStatus.active) return "No Active Wi-Fi"
-                return root.privacyStatus.is_trusted ? "Untrust Network (Switch to Random MAC)" : "Trust Network (Use Hardware MAC)"
+                return root.privacyStatus.is_trusted ? "Set Untrusted (Next Connect: Random MAC)" : "Set Trusted (Next Connect: Hardware MAC)"
               }
               iconText: root.privacyStatus && root.privacyStatus.is_trusted ? "󰌾" : "󰒃"
               enabled: root.privacyStatus && root.privacyStatus.active && !root.actionRunning
@@ -380,7 +408,7 @@ Panel {
 
             Button {
               width: parent.width
-              text: "Rotate Identity Now (New Random MAC)"
+              text: "Rotate Identity Now (New MAC & Hostname)"
               iconText: "󰑐"
               enabled: root.privacyStatus && root.privacyStatus.active && !root.actionRunning
               onClicked: {

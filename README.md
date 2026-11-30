@@ -10,11 +10,11 @@ An **anti-tracking and privacy hardening plugin for Omarchy Linux**. It prevents
 ## Features
 
 - 🛡️ **Per-Association MAC Randomization**: Automatically generates a completely fresh, randomized MAC address every time you connect or reconnect to untrusted Wi-Fi networks.
-- 🏷️ **DHCP Hostname Cloaking**: Automatically generates realistic consumer device hostnames (e.g. `LAPTOP-7F4K2A`) on untrusted networks instead of leaking your actual system hostname (`omarchy`).
-- 🏠 **Trusted Network Preservation**: Maintains your permanent hardware MAC address and real hostname on designated trusted networks (e.g. home or office).
+- 🏷️ **Per-Association DHCP Hostname Rotation**: Silently suppresses hostname leaks (`dhcp-send-hostname=false`) on initial join, then automatically rotates a realistic consumer hostname (e.g. `LAPTOP-7F4K2A`) on every disconnect (`down` dispatcher event) so each subsequent connection gets a fresh identity before DHCP starts.
+- 🏠 **Trusted Network Preservation**: Maintains your permanent hardware MAC address and real hostname on designated trusted networks (e.g. home or office). Toggling trust updates the profile cleanly without dropping your active connection.
 - 🌐 **IPv6 Privacy Extensions (RFC 4941)**: Enables rotating temporary IPv6 addresses for outbound internet traffic so websites and CDNs cannot track your session.
 - 🔕 **Silent Local Discovery (mDNS)**: Configures Avahi (`disable-publishing=yes`) to stop broadcasting your hostname to other devices on the local subnet.
-- 📊 **Omarchy Status Bar Widget**: Sleek monochrome shield widget in the Omarchy bar showing real-time privacy status with a popup control panel.
+- 📊 **Dynamic Omarchy Bar Widget & Popup**: Status bar icon dynamically reflects protection state (protected, trusted, exposed alert, disconnected) and the popup displays both active and permanent hardware (`permaddr`) MACs.
 - 💻 **CLI Management Utility**: Fast, scriptable command-line tool (`omarchy-wifi-privacy`) for checking status, toggling trust, and rotating identities.
 
 ---
@@ -31,7 +31,7 @@ graph TD
     
     B -- "NO (Public / Untrusted)" --> D["Untrusted Profile"]
     D --> D1["Fresh Random MAC Address"]
-    D --> D2["Realistic Cloaked Hostname ('LAPTOP-XXXXXX')"]
+    D --> D2["Silent on 1st Connect; Rotated 'LAPTOP-XXXXXX' on Every Disconnect"]
     
     A --> E["Global Privacy Posture"]
     E --> E1["Wi-Fi Probe Scanning: Randomized MAC"]
@@ -97,7 +97,7 @@ omarchy-wifi-privacy randomize
 │   └── omarchy-wifi-privacy       # Standalone privacy management CLI
 ├── system/
 │   ├── 30-wifi-privacy.conf       # NetworkManager global privacy rules
-│   └── 10-dhcp-hostname-privacy.sh # NM pre-up dispatcher hook for hostname cloaking
+│   └── 10-dhcp-hostname-privacy.sh # NM dispatcher hook (down) for per-association hostname rotation
 ├── test.js                        # Security & hardening regression test suite
 ├── .github/
 │   └── workflows/ci.yml          # Automated CI verification workflow

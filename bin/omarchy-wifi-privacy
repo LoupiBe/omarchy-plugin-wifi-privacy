@@ -2,44 +2,131 @@
 # omarchy-wifi-privacy: CLI tool for Wi-Fi identity randomization, MAC spoofing, and hostname privacy.
 # Hardened according to Omarchy Marketplace Producer-Side Bounds.
 
-export PATH="/usr/bin:/bin:/usr/local/bin"
+export PATH="/usr/bin:/bin"
 export LC_ALL=C
 set -euo pipefail
 
-# Bound total output lines (max 128) and bytes (max 8192)
-exec 1> >(head -n 128 | head -c 8192)
-trap "exec 1>&-; wait" EXIT
+SYS_NET_DIR="${SYS_NET_DIR:-/sys/class/net}"
+HOSTNAME_FILE="${HOSTNAME_FILE:-/etc/hostname}"
+WIFI_PRIVACY_CONF="${WIFI_PRIVACY_CONF:-/etc/NetworkManager/conf.d/30-wifi-privacy.conf}"
+AVAHI_CONF="${AVAHI_CONF:-/etc/avahi/avahi-daemon.conf}"
 
 get_wifi_iface() {
   local iface
-  iface=$(timeout 2s nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}' || true)
+  iface=$(timeout 2s nmcli --escape no -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}' || true)
   echo "${iface:0:32}"
 }
 
 get_active_wifi_conn() {
   local iface="$1"
-  [[ -z "$iface" ]] && echo "" && return
+  [[ -z "$iface" ]] && echo "" && return 0
   local conn
-  conn=$(timeout 2s nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null | awk -F: -v dev="$iface" '$2==dev{print $1; exit}' || true)
+  conn=$(timeout 2s nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null | head -n 1 || true)
+  [[ "$conn" == "--" ]] && conn=""
   echo "${conn:0:64}"
 }
 
 get_active_wifi_uuid() {
   local iface="$1"
-  [[ -z "$iface" ]] && echo "" && return
+  [[ -z "$iface" ]] && echo "" && return 0
   local uuid
-  uuid=$(timeout 2s nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null | awk -F: -v dev="$iface" '$2==dev{print $1; exit}' || true)
+  uuid=$(timeout 2s nmcli --escape no -g GENERAL.CON-UUID device show "$iface" 2>/dev/null | head -n 1 || true)
+  [[ "$uuid" == "--" ]] && uuid=""
   echo "${uuid:0:64}"
 }
 
-generate_fake_hostname() {
-  local prefix="LAPTOP"
-  local rand_id
-  rand_id=$(head -c 16 /dev/urandom 2>/dev/null | tr -dc 'A-Z0-9' | head -c 6 || true)
-  if [[ ${#rand_id} -lt 6 ]]; then
-    rand_id=$(printf '%04X%02X' "$RANDOM" "$((RANDOM % 256))")
+find_wifi_uuid_by_name() {
+  local target="$1"
+  local line uuid rest ctype cname fallback=""
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    uuid="${line%%:*}"
+    rest="${line#*:}"
+    ctype="${rest%%:*}"
+    cname="${rest#*:}"
+    if [[ "$cname" == "$target" ]]; then
+      if [[ "$ctype" == "802-11-wireless" ]]; then
+        echo "${uuid:0:64}"
+        return 0
+      fi
+      [[ -z "$fallback" ]] && fallback="${uuid:0:64}"
+    fi
+  done < <(timeout 2s nmcli --escape no -t -f UUID,TYPE,NAME connection show 2>/dev/null || true)
+  echo "$fallback"
+}
+
+get_hw_mac() {
+  local iface="$1"
+  local mac=""
+  mac=$(timeout 2s ip -o link show "$iface" 2>/dev/null | sed -n 's/.*permaddr \([0-9a-fA-F:]\{17\}\).*/\1/p' | head -n 1 || true)
+  if [[ -z "$mac" || "$mac" == "00:00:00:00:00:00" ]]; then
+    mac=$(timeout 2s ethtool -P "$iface" 2>/dev/null | grep -oE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | head -n 1 || true)
   fi
-  echo "${prefix}-${rand_id:0:6}"
+  if [[ -z "$mac" || "$mac" == "00:00:00:00:00:00" ]]; then
+    mac=$(grep -oE '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' "${SYS_NET_DIR}/${iface}/perm_addr" 2>/dev/null | head -n 1 || true)
+  fi
+  if [[ -z "$mac" || "$mac" == "00:00:00:00:00:00" ]]; then
+    echo "unknown"
+  else
+    echo "${mac,,}"
+  fi
+}
+
+get_current_mac() {
+  local iface="$1"
+  local mac=""
+  mac=$(timeout 2s ip -o link show "$iface" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-fA-F:]\{17\}\).*/\1/p' | head -n 1 || true)
+  if [[ -z "$mac" ]]; then
+    mac=$(grep -oE '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' "${SYS_NET_DIR}/${iface}/address" 2>/dev/null | head -n 1 || true)
+  fi
+  if [[ -z "$mac" ]]; then
+    echo "unknown"
+  else
+    echo "${mac,,}"
+  fi
+}
+
+is_locally_administered_mac() {
+  local mac="${1:-}"
+  [[ "$mac" =~ ^([0-9a-fA-F]{2}):([0-9a-fA-F]{2}:){4}[0-9a-fA-F]{2}$ ]] || return 1
+  local first_octet=$((16#${BASH_REMATCH[1]}))
+  (( (first_octet & 2) != 0 ))
+}
+
+is_dhcp_send_hostname_enabled() {
+  local raw="${1,,}"
+  case "$raw" in
+    1|true|yes|on|"1 (true)")
+      return 0
+      ;;
+    0|false|no|off|"0 (false)")
+      return 1
+      ;;
+    *)
+      if [[ -f "$WIFI_PRIVACY_CONF" ]] && grep -qE '^\s*ipv4\.dhcp-send-hostname\s*=\s*(false|no|0)\b' "$WIFI_PRIVACY_CONF" 2>/dev/null; then
+        return 1
+      fi
+      return 0
+      ;;
+  esac
+}
+
+generate_fake_hostname() {
+  local exclude="${1:-}"
+  local prefix="LAPTOP"
+  local rand_id candidate attempt
+  for attempt in 1 2 3 4 5; do
+    rand_id=$({ head -c 256 /dev/urandom 2>/dev/null | tr -dc 'A-Z0-9' || true; } | head -c 6)
+    if [[ ${#rand_id} -lt 6 ]]; then
+      rand_id=$(printf '%04X%02X' "$RANDOM" "$((RANDOM % 256))")
+    fi
+    candidate="${prefix}-${rand_id:0:6}"
+    if [[ -z "$exclude" || "$candidate" != "$exclude" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  echo "$candidate"
 }
 
 cmd_status() {
@@ -49,10 +136,11 @@ cmd_status() {
   fi
 
   local iface conn_name conn_uuid hw_mac current_mac
-  local cloned_mac dhcp_host real_host is_trusted is_mac_rand ipv6_temp avahi_hidden
+  local cloned_mac dhcp_host dhcp_send_host dhcp_display dhcp_tag real_host
+  local is_trusted is_mac_rand ipv6_temp avahi_hidden
 
   iface=$(get_wifi_iface)
-  real_host=$(head -n 1 /etc/hostname 2>/dev/null || hostname 2>/dev/null || echo "unknown")
+  real_host=$(head -n 1 "$HOSTNAME_FILE" 2>/dev/null || hostname 2>/dev/null || echo "unknown")
   real_host="${real_host:0:64}"
 
   if [[ -z "$iface" ]]; then
@@ -67,23 +155,20 @@ cmd_status() {
   conn_name=$(get_active_wifi_conn "$iface")
   conn_uuid=$(get_active_wifi_uuid "$iface")
 
-  # Hardware permanent MAC bounded with timeout
-  hw_mac=$(timeout 2s ethtool -P "$iface" 2>/dev/null | awk '{print $3}' || true)
-  if [[ -z "$hw_mac" || "$hw_mac" == "Cannot"* ]]; then
-    hw_mac=$(cat "/sys/class/net/$iface/address" 2>/dev/null || echo "unknown")
-  fi
+  hw_mac=$(get_hw_mac "$iface")
   hw_mac="${hw_mac:0:32}"
 
-  # Current active MAC bounded with timeout
-  current_mac=$(timeout 2s ip link show "$iface" 2>/dev/null | awk '/link\/ether/ {print $2}' || echo "unknown")
+  current_mac=$(get_current_mac "$iface")
   current_mac="${current_mac:0:32}"
 
   if [[ -n "$conn_uuid" ]]; then
-    cloned_mac=$(timeout 2s nmcli -g 802-11-wireless.cloned-mac-address connection show "$conn_uuid" 2>/dev/null || true)
-    dhcp_host=$(timeout 2s nmcli -g ipv4.dhcp-hostname connection show "$conn_uuid" 2>/dev/null || true)
+    cloned_mac=$(timeout 2s nmcli --escape no -g 802-11-wireless.cloned-mac-address connection show "$conn_uuid" 2>/dev/null | head -n 1 || true)
+    dhcp_host=$(timeout 2s nmcli --escape no -g ipv4.dhcp-hostname connection show "$conn_uuid" 2>/dev/null | head -n 1 || true)
+    dhcp_send_host=$(timeout 2s nmcli --escape no -g ipv4.dhcp-send-hostname connection show "$conn_uuid" 2>/dev/null | head -n 1 || true)
   else
     cloned_mac=""
     dhcp_host=""
+    dhcp_send_host=""
   fi
   dhcp_host="${dhcp_host:0:64}"
 
@@ -93,13 +178,36 @@ cmd_status() {
     is_trusted=false
   fi
 
-  if [[ -n "$current_mac" && -n "$hw_mac" && "$current_mac" != "$hw_mac" && "$current_mac" != "unknown" ]]; then
-    is_mac_rand=true
+  if [[ -n "$current_mac" && "$current_mac" != "unknown" ]]; then
+    if [[ -n "$hw_mac" && "$hw_mac" != "unknown" ]]; then
+      if [[ "$current_mac" != "$hw_mac" ]]; then
+        is_mac_rand=true
+      else
+        is_mac_rand=false
+      fi
+    elif is_locally_administered_mac "$current_mac"; then
+      is_mac_rand=true
+    else
+      is_mac_rand=false
+    fi
   else
     is_mac_rand=false
   fi
 
-  # IPv6 privacy bounded with timeout
+  if [[ -z "$conn_uuid" ]]; then
+    dhcp_display="--"
+    dhcp_tag="[Disconnected]"
+  elif ! is_dhcp_send_hostname_enabled "$dhcp_send_host"; then
+    dhcp_display="Hidden (not sent)"
+    dhcp_tag="[Silent]"
+  elif [[ -n "$dhcp_host" ]]; then
+    dhcp_display="$dhcp_host"
+    dhcp_tag="[Cloaked]"
+  else
+    dhcp_display="$real_host"
+    dhcp_tag="[System Default]"
+  fi
+
   local tempaddr
   tempaddr=$(timeout 2s sysctl -n "net.ipv6.conf.${iface}.use_tempaddr" 2>/dev/null || echo "0")
   if [[ "$tempaddr" == "2" ]]; then
@@ -108,18 +216,16 @@ cmd_status() {
     ipv6_temp=false
   fi
 
-  # Avahi mDNS publishing status
-  if grep -qE "^\s*disable-publishing\s*=\s*yes" /etc/avahi/avahi-daemon.conf 2>/dev/null; then
+  if grep -qE "^\s*disable-publishing\s*=\s*yes" "$AVAHI_CONF" 2>/dev/null; then
     avahi_hidden=true
   else
     avahi_hidden=false
   fi
 
-  # Clean values for JSON output (escaping quotes and backslashes)
   local safe_conn_name="${conn_name//\\/\\\\}"
   safe_conn_name="${safe_conn_name//\"/\\\"}"
-  local safe_dhcp_host="${dhcp_host//\\/\\\\}"
-  safe_dhcp_host="${safe_dhcp_host//\"/\\\"}"
+  local safe_dhcp_display="${dhcp_display//\\/\\\\}"
+  safe_dhcp_display="${safe_dhcp_display//\"/\\\"}"
   local safe_real_host="${real_host//\\/\\\\}"
   safe_real_host="${safe_real_host//\"/\\\"}"
 
@@ -135,7 +241,7 @@ cmd_status() {
   "is_mac_randomized": ${is_mac_rand},
   "is_trusted": ${is_trusted},
   "real_hostname": "${safe_real_host}",
-  "dhcp_hostname": "${safe_dhcp_host:-$safe_real_host}",
+  "dhcp_hostname": "${safe_dhcp_display}",
   "ipv6_tempaddr": ${ipv6_temp},
   "avahi_hidden": ${avahi_hidden}
 }
@@ -147,7 +253,7 @@ EOF
     echo "Network Type:     $([ "$is_trusted" = true ] && echo 'Trusted (Hardware MAC)' || echo 'Untrusted (Randomized identity)')"
     echo "Active MAC:       $current_mac $([ "$is_mac_rand" = true ] && echo '[Randomized]' || echo '[Hardware Permanent]')"
     echo "Hardware MAC:     $hw_mac"
-    echo "DHCP Hostname:    ${dhcp_host:-$real_host} $([ -n "$dhcp_host" ] && echo '[Cloaked]' || echo '[System Default]')"
+    echo "DHCP Hostname:    ${dhcp_display} ${dhcp_tag}"
     echo "IPv6 Privacy:     $([ "$ipv6_temp" = true ] && echo 'Enabled (RFC 4941 temporary addresses)' || echo 'Disabled')"
     echo "mDNS Broadcast:   $([ "$avahi_hidden" = true ] && echo 'Hidden (disable-publishing=yes)' || echo 'Active (advertising on LAN)')"
   fi
@@ -162,11 +268,11 @@ cmd_trust() {
     conn_uuid=$(get_active_wifi_uuid "$iface")
     [[ -z "$conn_uuid" ]] && { echo "Error: No active Wi-Fi connection and no SSID specified." >&2; exit 1; }
   else
-    conn_uuid=$(timeout 2s nmcli -t -f UUID,NAME connection show 2>/dev/null | awk -F: -v name="$target" '$2==name{print $1; exit}' || true)
+    conn_uuid=$(find_wifi_uuid_by_name "$target")
     [[ -z "$conn_uuid" ]] && { echo "Error: Connection '$target' not found." >&2; exit 1; }
   fi
 
-  echo "Marking connection as TRUSTED (preserving hardware MAC & real hostname)..."
+  echo "Marking connection as TRUSTED (preserving hardware MAC & real hostname on next connect)..."
   timeout 5s nmcli connection modify "$conn_uuid" \
     802-11-wireless.cloned-mac-address "preserve" \
     ipv4.dhcp-send-hostname "true" \
@@ -174,27 +280,25 @@ cmd_trust() {
     ipv4.dhcp-hostname "" \
     ipv6.dhcp-hostname ""
 
-  if [[ -n "$iface" ]]; then
-    timeout 5s nmcli device reapply "$iface" 2>/dev/null || true
-  fi
-  echo "Done. Connection is now marked as trusted."
+  echo "Done. Connection profile updated to trusted (applies on next reconnect)."
 }
 
 cmd_untrust() {
   local target="${1:-}"
-  local iface conn_uuid fake_name
+  local iface conn_uuid current_host fake_name
   iface=$(get_wifi_iface)
 
   if [[ -z "$target" ]]; then
     conn_uuid=$(get_active_wifi_uuid "$iface")
     [[ -z "$conn_uuid" ]] && { echo "Error: No active Wi-Fi connection and no SSID specified." >&2; exit 1; }
   else
-    conn_uuid=$(timeout 2s nmcli -t -f UUID,NAME connection show 2>/dev/null | awk -F: -v name="$target" '$2==name{print $1; exit}' || true)
+    conn_uuid=$(find_wifi_uuid_by_name "$target")
     [[ -z "$conn_uuid" ]] && { echo "Error: Connection '$target' not found." >&2; exit 1; }
   fi
 
-  fake_name=$(generate_fake_hostname)
-  echo "Marking connection as UNTRUSTED (randomized MAC & cloaked hostname: $fake_name)..."
+  current_host=$(timeout 2s nmcli --escape no -g ipv4.dhcp-hostname connection show "$conn_uuid" 2>/dev/null | head -n 1 || true)
+  fake_name=$(generate_fake_hostname "$current_host")
+  echo "Marking connection as UNTRUSTED (randomized MAC & cloaked hostname '$fake_name' on next connect)..."
   timeout 5s nmcli connection modify "$conn_uuid" \
     802-11-wireless.cloned-mac-address "random" \
     ipv4.dhcp-send-hostname "true" \
@@ -202,18 +306,17 @@ cmd_untrust() {
     ipv4.dhcp-hostname "$fake_name" \
     ipv6.dhcp-hostname "$fake_name"
 
-  echo "Re-activating connection to apply new identity..."
-  timeout 10s nmcli connection up "$conn_uuid" 2>/dev/null || true
-  echo "Done. Connected with randomized MAC and hostname '$fake_name'."
+  echo "Done. Connection profile updated to untrusted (applies on next reconnect, or run 'randomize')."
 }
 
 cmd_randomize() {
-  local iface conn_uuid fake_name
+  local iface conn_uuid current_host fake_name
   iface=$(get_wifi_iface)
   conn_uuid=$(get_active_wifi_uuid "$iface")
   [[ -z "$conn_uuid" ]] && { echo "Error: No active Wi-Fi connection." >&2; exit 1; }
 
-  fake_name=$(generate_fake_hostname)
+  current_host=$(timeout 2s nmcli --escape no -g ipv4.dhcp-hostname connection show "$conn_uuid" 2>/dev/null | head -n 1 || true)
+  fake_name=$(generate_fake_hostname "$current_host")
   echo "Rotating identity -> Fresh random MAC and new hostname: $fake_name..."
   timeout 5s nmcli connection modify "$conn_uuid" \
     802-11-wireless.cloned-mac-address "random" \
@@ -226,25 +329,30 @@ cmd_randomize() {
   echo "Identity rotated successfully."
 }
 
-case "${1:-status}" in
-  status)
-    shift
-    cmd_status "$@"
-    ;;
-  trust)
-    shift
-    cmd_trust "$@"
-    ;;
-  untrust)
-    shift
-    cmd_untrust "$@"
-    ;;
-  randomize)
-    shift
-    cmd_randomize "$@"
-    ;;
-  help|--help|-h)
-    cat <<USAGE
+main() {
+  # Bound total output lines (max 128) and bytes (max 8192)
+  exec 1> >(head -n 128 | head -c 8192)
+  trap "exec 1>&-; wait" EXIT
+
+  case "${1:-status}" in
+    status)
+      shift || true
+      cmd_status "$@"
+      ;;
+    trust)
+      shift || true
+      cmd_trust "$@"
+      ;;
+    untrust)
+      shift || true
+      cmd_untrust "$@"
+      ;;
+    randomize)
+      shift || true
+      cmd_randomize "$@"
+      ;;
+    help|--help|-h)
+      cat <<USAGE
 Usage: omarchy-wifi-privacy <command> [arguments]
 
 Commands:
@@ -253,9 +361,14 @@ Commands:
   untrust [SSID]        Mark network as untrusted (random MAC + cloaked hostname)
   randomize             Force a fresh randomized MAC and cloaked hostname immediately
 USAGE
-    ;;
-  *)
-    echo "Unknown command: $1 (see --help)" >&2
-    exit 1
-    ;;
-esac
+      ;;
+    *)
+      echo "Unknown command: $1 (see --help)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -8,6 +9,7 @@ BarWidget {
 
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  readonly property var privacyStatus: panelLoader.item ? panelLoader.item.privacyStatus : null
 
   function open() {
     if (panelLoader.item) panelLoader.item.open()
@@ -51,8 +53,26 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰒃"
-    tooltipText: "Wi-Fi Privacy & Anti-Tracking"
+    useActiveColor: true
+    activeColor: Commons.Color.urgent
+    dimmed: !(root.privacyStatus && root.privacyStatus.active)
+    active: Boolean(root.privacyStatus && root.privacyStatus.active && !root.privacyStatus.is_trusted && !root.privacyStatus.is_mac_randomized)
+    text: {
+      if (!root.privacyStatus || !root.privacyStatus.active) return "󰒃"
+      if (root.privacyStatus.is_trusted) return "󰌾"
+      return root.privacyStatus.is_mac_randomized ? "󰒃" : "󰌾"
+    }
+    tooltipText: {
+      if (!root.privacyStatus || !root.privacyStatus.active) return "Wi-Fi Privacy: Disconnected"
+      if (root.privacyStatus.is_trusted) {
+        return root.privacyStatus.is_mac_randomized
+          ? "Wi-Fi Privacy: Trusted (Random MAC until reconnect)"
+          : "Wi-Fi Privacy: Trusted (" + root.privacyStatus.ssid + ")"
+      }
+      return root.privacyStatus.is_mac_randomized
+        ? "Wi-Fi Privacy: Protected (" + root.privacyStatus.ssid + ")"
+        : "Wi-Fi Privacy: Hardware MAC Exposed (" + root.privacyStatus.ssid + ")"
+    }
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) {
         root.toggle()

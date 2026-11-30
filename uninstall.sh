@@ -11,11 +11,18 @@ if [[ $EUID -ne 0 ]]; then
   exec sudo "$0" "$@"
 fi
 
-TARGET_USER="${SUDO_USER:-$USER}"
+if [[ -n "${SUDO_USER:-}" ]]; then
+  TARGET_USER="$SUDO_USER"
+elif [[ -n "${PKEXEC_UID:-}" ]]; then
+  TARGET_USER=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+else
+  TARGET_USER="$USER"
+fi
 TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 
 echo "[1/4] Removing NetworkManager privacy configurations..."
 rm -f /etc/NetworkManager/conf.d/30-wifi-privacy.conf
+rm -f /etc/NetworkManager/dispatcher.d/10-dhcp-hostname-privacy.sh
 rm -f /etc/NetworkManager/dispatcher.d/pre-up.d/10-dhcp-hostname-privacy.sh
 systemctl reload NetworkManager 2>/dev/null || true
 

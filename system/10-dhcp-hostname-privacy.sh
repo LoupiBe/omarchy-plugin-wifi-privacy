@@ -1,43 +1,85 @@
 #!/bin/bash
-# /etc/NetworkManager/dispatcher.d/pre-up.d/10-dhcp-hostname-privacy.sh
+# /etc/NetworkManager/dispatcher.d/10-dhcp-hostname-privacy.sh
 # Managed by omarchy-plugin-wifi-privacy
-# Automatically assigns realistic consumer hostnames to untrusted Wi-Fi connections.
+# Rotates realistic consumer hostnames on untrusted Wi-Fi disconnects so every
+# subsequent connection receives a fresh hostname before DHCP starts.
 
+export PATH="/usr/bin:/bin"
+export LC_ALL=C
 set -euo pipefail
 
-IFACE="${1:-}"
-ACTION="${2:-}"
+SYS_NET_DIR="${SYS_NET_DIR:-/sys/class/net}"
 
-# Only handle pre-up events on wireless interfaces
-[[ "$ACTION" == "pre-up" ]] || exit 0
-[[ -n "$IFACE" ]] || exit 0
-[[ -d "/sys/class/net/${IFACE}/wireless" ]] || exit 0
+generate_fake_hostname() {
+  local exclude="${1:-}"
+  local prefix="LAPTOP"
+  local rand_id candidate attempt
+  for attempt in 1 2 3 4 5; do
+    rand_id=$({ head -c 256 /dev/urandom 2>/dev/null | tr -dc 'A-Z0-9' || true; } | head -c 6)
+    if [[ ${#rand_id} -lt 6 ]]; then
+      rand_id=$(printf '%04X%02X' "$RANDOM" "$((RANDOM % 256))")
+    fi
+    candidate="${prefix}-${rand_id:0:6}"
+    if [[ -z "$exclude" || "$candidate" != "$exclude" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  echo "$candidate"
+}
 
-UUID="${CONNECTION_UUID:-}"
-[[ -n "$UUID" ]] || exit 0
-
-# Check if connection is explicitly configured to preserve physical MAC (trusted)
-CLONED_MAC=$(nmcli -g 802-11-wireless.cloned-mac-address connection show "$UUID" 2>/dev/null || true)
-if [[ "$CLONED_MAC" == "preserve" ]]; then
-  # Trusted network: keep real system hostname
-  exit 0
-fi
-
-# For untrusted networks, check if a fake hostname is already assigned
-CURRENT_DHCP_HOST=$(nmcli -g ipv4.dhcp-hostname connection show "$UUID" 2>/dev/null || true)
-if [[ -z "$CURRENT_DHCP_HOST" ]]; then
-  # Generate a realistic laptop name (e.g. LAPTOP-7F4K2A)
-  RAND_ID=$(head -c 16 /dev/urandom | tr -dc 'A-Z0-9' | head -c 6)
-  if [[ ${#RAND_ID} -lt 6 ]]; then
-    RAND_ID=$(printf '%04X%02X' "$RANDOM" "$((RANDOM % 256))")
+is_wireless_connection() {
+  local iface="$1"
+  local uuid="$2"
+  if [[ -d "${SYS_NET_DIR}/${iface}/wireless" ]]; then
+    return 0
   fi
-  FAKE_NAME="LAPTOP-${RAND_ID}"
+  local conn_type
+  conn_type=$(timeout 3s nmcli --escape no -g connection.type connection show "$uuid" 2>/dev/null | head -n 1 || true)
+  [[ "$conn_type" == "802-11-wireless" ]]
+}
 
-  nmcli connection modify "$UUID" \
+handle_dispatch() {
+  local iface="${1:-}"
+  local action="${2:-}"
+
+  # Rotate only on deactivation (down) so the next connection gets a fresh
+  # hostname before DHCP ip-config begins.
+  [[ "$action" == "down" ]] || return 0
+  [[ "${CONNECTION_EXTERNAL:-0}" == "1" ]] && return 0
+  [[ -n "$iface" ]] || return 0
+
+  local uuid="${CONNECTION_UUID:-}"
+  [[ -n "$uuid" ]] || return 0
+
+  is_wireless_connection "$iface" "$uuid" || return 0
+
+  # Guard against race condition during immediate reactivation (e.g. `randomize`)
+  if timeout 3s nmcli --escape no -t -f UUID connection show --active 2>/dev/null | grep -Fxq "$uuid"; then
+    return 0
+  fi
+
+  # Check if connection is explicitly configured to preserve physical MAC (trusted)
+  local cloned_mac
+  cloned_mac=$(timeout 3s nmcli --escape no -g 802-11-wireless.cloned-mac-address connection show "$uuid" 2>/dev/null | head -n 1 || true)
+  if [[ "$cloned_mac" == "preserve" ]]; then
+    # Trusted network: keep real system hostname
+    return 0
+  fi
+
+  local current_host fake_name
+  current_host=$(timeout 3s nmcli --escape no -g ipv4.dhcp-hostname connection show "$uuid" 2>/dev/null | head -n 1 || true)
+  fake_name=$(generate_fake_hostname "$current_host")
+
+  timeout 3s nmcli connection modify "$uuid" \
     ipv4.dhcp-send-hostname "true" \
     ipv6.dhcp-send-hostname "true" \
-    ipv4.dhcp-hostname "$FAKE_NAME" \
-    ipv6.dhcp-hostname "$FAKE_NAME" 2>/dev/null || true
-fi
+    ipv4.dhcp-hostname "$fake_name" \
+    ipv6.dhcp-hostname "$fake_name" 2>/dev/null || true
 
-exit 0
+  return 0
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  handle_dispatch "$@"
+fi

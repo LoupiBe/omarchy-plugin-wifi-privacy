@@ -148,6 +148,271 @@ console.log('\n[Test 7] Verifying Process Watchdog Timers and Component.onDestru
   console.log('  ✓ Process watchdog timers, destruction cleanup, 0-ms fresh data, and battery saver verified.');
 }
 
+// -------------------------------------------------------------
+// Helper for hermetic CLI & dispatcher tests
+// -------------------------------------------------------------
+const os = require('os');
+const { execFileSync } = require('child_process');
+
+function runBashHarness(bashSnippet, extraEnv = {}) {
+  return execFileSync('bash', ['-c', bashSnippet], {
+    encoding: 'utf8',
+    env: {
+      PATH: '/usr/bin:/bin',
+      LC_ALL: 'C',
+      ...extraEnv
+    }
+  });
+}
+
+// -------------------------------------------------------------
+// Test 8: Hermetic CLI tests (permaddr, LAA fallback, SSID ':', trust/untrust, entropy)
+// -------------------------------------------------------------
+console.log('\n[Test 8] Testing bin/omarchy-wifi-privacy with hermetic mocks...');
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wifi-privacy-cli-test-'));
+  try {
+    const cliPath = path.join(__dirname, 'bin', 'omarchy-wifi-privacy');
+    const sysNetDir = path.join(tmpDir, 'sys_net');
+    fs.mkdirSync(path.join(sysNetDir, 'wlan0'), { recursive: true });
+    fs.writeFileSync(path.join(sysNetDir, 'wlan0', 'address'), '02:00:00:00:00:02\n');
+    const hostFile = path.join(tmpDir, 'hostname');
+    fs.writeFileSync(hostFile, 'desktop-host\n');
+    const nmConf = path.join(tmpDir, '30-wifi-privacy.conf');
+    fs.writeFileSync(nmConf, 'ipv4.dhcp-send-hostname=false\n');
+    const avahiConf = path.join(tmpDir, 'avahi-daemon.conf');
+    fs.writeFileSync(avahiConf, '[publish]\ndisable-publishing=yes\n');
+    const nmLog = path.join(tmpDir, 'nmcli.log');
+
+    const baseEnv = {
+      SYS_NET_DIR: sysNetDir,
+      HOSTNAME_FILE: hostFile,
+      WIFI_PRIVACY_CONF: nmConf,
+      AVAHI_CONF: avahiConf,
+      NM_LOG: nmLog
+    };
+
+    // 8a: ip permaddr without ethtool + SSID containing colons + dhcp-send-hostname=-1
+    const out8a = runBashHarness(`
+      timeout() { shift; "$@"; }
+      ethtool() { return 127; }
+      sysctl() { echo "2"; }
+      ip() {
+        echo '3: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\\    link/ether 02:00:00:00:00:02 brd ff:ff:ff:ff:ff:ff permaddr aa:bb:cc:dd:ee:ff'
+      }
+      nmcli() {
+        if [[ "$*" == *"device status"* ]]; then
+          echo "wlan0:wifi"
+        elif [[ "$*" == *"GENERAL.CONNECTION"* ]]; then
+          echo "Cafe:Guest:WiFi"
+        elif [[ "$*" == *"GENERAL.CON-UUID"* ]]; then
+          echo "11111111-2222-3333-4444-555555555555"
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then
+          echo "random"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then
+          echo ""
+        elif [[ "$*" == *"ipv4.dhcp-send-hostname"* ]]; then
+          echo "-1"
+        fi
+      }
+      source "${cliPath}"
+      cmd_status --json
+    `, baseEnv);
+
+    const parsed8a = JSON.parse(out8a);
+    assert.strictEqual(parsed8a.active, true);
+    assert.strictEqual(parsed8a.iface, 'wlan0');
+    assert.strictEqual(parsed8a.ssid, 'Cafe:Guest:WiFi');
+    assert.strictEqual(parsed8a.hw_mac, 'aa:bb:cc:dd:ee:ff');
+    assert.strictEqual(parsed8a.current_mac, '02:00:00:00:00:02');
+    assert.strictEqual(parsed8a.is_mac_randomized, true);
+    assert.strictEqual(parsed8a.is_trusted, false);
+    assert.strictEqual(parsed8a.dhcp_hostname, 'Hidden (not sent)');
+    assert.strictEqual(parsed8a.ipv6_tempaddr, true);
+    assert.strictEqual(parsed8a.avahi_hidden, true);
+
+    // 8b: Fallback to ethtool -P when ip has no permaddr
+    const out8b = runBashHarness(`
+      timeout() { shift; "$@"; }
+      ethtool() { echo "Permanent address: aa:bb:cc:dd:ee:01"; }
+      sysctl() { echo "2"; }
+      ip() { echo '3: wlan0: <UP> mtu 1500\\    link/ether 02:00:00:00:00:02 brd ff:ff:ff:ff:ff:ff'; }
+      nmcli() {
+        if [[ "$*" == *"device status"* ]]; then echo "wlan0:wifi"
+        elif [[ "$*" == *"GENERAL.CONNECTION"* ]]; then echo "Public-Guest-WiFi"
+        elif [[ "$*" == *"GENERAL.CON-UUID"* ]]; then echo "11111111-2222-3333-4444-555555555555"
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then echo "random"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then echo "LAPTOP-9Z4K2M"
+        elif [[ "$*" == *"ipv4.dhcp-send-hostname"* ]]; then echo "1"
+        fi
+      }
+      source "${cliPath}"
+      cmd_status --json
+    `, baseEnv);
+    const parsed8b = JSON.parse(out8b);
+    assert.strictEqual(parsed8b.hw_mac, 'aa:bb:cc:dd:ee:01');
+    assert.strictEqual(parsed8b.is_mac_randomized, true);
+    assert.strictEqual(parsed8b.dhcp_hostname, 'LAPTOP-9Z4K2M');
+
+    // 8c: Fallback to LAA bit when neither permaddr nor ethtool exists
+    const out8c = runBashHarness(`
+      timeout() { shift; "$@"; }
+      ethtool() { return 1; }
+      sysctl() { echo "0"; }
+      ip() { echo '3: wlan0: <UP> mtu 1500\\    link/ether 02:00:00:00:00:09 brd ff:ff:ff:ff:ff:ff'; }
+      nmcli() {
+        if [[ "$*" == *"device status"* ]]; then echo "wlan0:wifi"
+        elif [[ "$*" == *"GENERAL.CONNECTION"* ]]; then echo "Public-Guest-WiFi"
+        elif [[ "$*" == *"GENERAL.CON-UUID"* ]]; then echo "11111111-2222-3333-4444-555555555555"
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then echo "random"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then echo "LAPTOP-1A2B3C"
+        elif [[ "$*" == *"ipv4.dhcp-send-hostname"* ]]; then echo "1"
+        fi
+      }
+      source "${cliPath}"
+      cmd_status --json
+    `, baseEnv);
+    const parsed8c = JSON.parse(out8c);
+    assert.strictEqual(parsed8c.hw_mac, 'unknown');
+    assert.strictEqual(parsed8c.is_mac_randomized, true);
+
+    // 8d: Non-disruptive trust / untrust (no connection up/reapply) + SSID with ':'
+    fs.writeFileSync(nmLog, '');
+    runBashHarness(`
+      timeout() { shift; "$@"; }
+      nmcli() {
+        echo "$*" >> "$NM_LOG"
+        if [[ "$*" == *"device status"* ]]; then echo "wlan0:wifi"
+        elif [[ "$*" == *"UUID,TYPE,NAME connection show"* ]]; then echo "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee:802-11-wireless:Cafe:Guest:WiFi"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then echo "LAPTOP-1A2B3C"
+        fi
+      }
+      source "${cliPath}"
+      cmd_trust "Cafe:Guest:WiFi" >/dev/null
+      cmd_untrust "Cafe:Guest:WiFi" >/dev/null
+    `, baseEnv);
+    const nmCommands = fs.readFileSync(nmLog, 'utf8');
+    assert(nmCommands.includes('connection modify aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee 802-11-wireless.cloned-mac-address preserve'), 'trust should modify target UUID');
+    assert(nmCommands.includes('connection modify aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee 802-11-wireless.cloned-mac-address random'), 'untrust should modify target UUID');
+    assert(!nmCommands.includes('connection up'), 'trust/untrust must not tear down or reconnect active Wi-Fi');
+    assert(!nmCommands.includes('device reapply'), 'trust/untrust must not reapply active Wi-Fi');
+
+    // 8e: Entropy & exclusion check for generate_fake_hostname
+    const out8e = runBashHarness(`
+      source "${cliPath}"
+      for i in $(seq 1 25); do
+        generate_fake_hostname "LAPTOP-ABCDEF"
+      done
+    `, baseEnv);
+    const names = out8e.trim().split('\n');
+    assert.strictEqual(names.length, 25);
+    assert(names.every(n => /^LAPTOP-[A-Z0-9]{6}$/.test(n) && n !== 'LAPTOP-ABCDEF'), 'Generated hostnames must match LAPTOP-[A-Z0-9]{6} and avoid excluded value');
+    assert(names.some(n => /[G-Z]/.test(n.slice(7))), 'Entropy check: urandom alphanumeric pool should produce non-hex letters [G-Z]');
+
+    console.log('  ✓ CLI permaddr, ethtool/LAA fallbacks, SSID colon handling, non-disruptive trust/untrust, and entropy PASSED.');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// -------------------------------------------------------------
+// Test 9: Hermetic NetworkManager dispatcher hook tests
+// -------------------------------------------------------------
+console.log('\n[Test 9] Testing system/10-dhcp-hostname-privacy.sh dispatcher hook...');
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wifi-privacy-hook-test-'));
+  try {
+    const hookPath = path.join(__dirname, 'system', '10-dhcp-hostname-privacy.sh');
+    const sysNetDir = path.join(tmpDir, 'sys_net');
+    fs.mkdirSync(path.join(sysNetDir, 'wlan0', 'wireless'), { recursive: true });
+    const nmLog = path.join(tmpDir, 'hook_nmcli.log');
+
+    const baseEnv = {
+      SYS_NET_DIR: sysNetDir,
+      NM_LOG: nmLog,
+      CONNECTION_UUID: '99999999-8888-7777-6666-555555555555',
+      CONNECTION_EXTERNAL: '0'
+    };
+
+    // 9a: Untrusted disconnect (down, UUID not active) rotates hostname
+    fs.writeFileSync(nmLog, '');
+    runBashHarness(`
+      timeout() { shift; "$@"; }
+      nmcli() {
+        echo "$*" >> "$NM_LOG"
+        if [[ "$*" == *"UUID connection show --active"* ]]; then echo ""
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then echo "random"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then echo "LAPTOP-OLD123"
+        fi
+      }
+      source "${hookPath}"
+      handle_dispatch "wlan0" "down"
+    `, baseEnv);
+    const log9a = fs.readFileSync(nmLog, 'utf8');
+    const modMatch = log9a.match(/connection modify 99999999-8888-7777-6666-555555555555 ipv4\.dhcp-send-hostname true ipv6\.dhcp-send-hostname true ipv4\.dhcp-hostname (LAPTOP-[A-Z0-9]{6}) ipv6\.dhcp-hostname \1/);
+    assert(modMatch, 'down event on untrusted inactive Wi-Fi must rotate LAPTOP-XXXXXX');
+    assert.notStrictEqual(modMatch[1], 'LAPTOP-OLD123', 'Rotated hostname must differ from previous hostname');
+
+    // 9b: Race-condition guard when UUID is active (e.g., randomize)
+    fs.writeFileSync(nmLog, '');
+    runBashHarness(`
+      timeout() { shift; "$@"; }
+      nmcli() {
+        echo "$*" >> "$NM_LOG"
+        if [[ "$*" == *"UUID connection show --active"* ]]; then echo "99999999-8888-7777-6666-555555555555"
+        fi
+      }
+      source "${hookPath}"
+      handle_dispatch "wlan0" "down"
+    `, baseEnv);
+    assert(!fs.readFileSync(nmLog, 'utf8').includes('connection modify'), 'Must skip rotation if UUID is active (randomize guard)');
+
+    // 9c: Trusted network (preserve), up/pre-up events, and non-wireless interface ignored
+    fs.writeFileSync(nmLog, '');
+    runBashHarness(`
+      timeout() { shift; "$@"; }
+      nmcli() {
+        echo "$*" >> "$NM_LOG"
+        if [[ "$*" == *"UUID connection show --active"* ]]; then echo ""
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then echo "preserve"
+        elif [[ "$*" == *"connection.type"* ]]; then echo "802-3-ethernet"
+        fi
+      }
+      source "${hookPath}"
+      handle_dispatch "wlan0" "down"
+      handle_dispatch "wlan0" "up"
+      handle_dispatch "wlan0" "pre-up"
+      handle_dispatch "eth0" "down"
+    `, baseEnv);
+    assert(!fs.readFileSync(nmLog, 'utf8').includes('connection modify'), 'Trusted, non-down, and wired events must not modify hostname');
+
+    console.log('  ✓ Dispatcher down rotation, anti-race guard, and trusted/non-down skips PASSED.');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// -------------------------------------------------------------
+// Test 10: QML PlainText & PanelHero Contract Checks across BarWidget & Panel
+// -------------------------------------------------------------
+console.log('\n[Test 10] Verifying BarWidget.qml and Panel.qml QML safety contracts...');
+{
+  const barCode = fs.readFileSync(path.join(__dirname, 'BarWidget.qml'), 'utf8');
+  const panelCode = fs.readFileSync(path.join(__dirname, 'Panel.qml'), 'utf8');
+
+  const barTextBlocks = barCode.split(/\bText\s*\{/).slice(1);
+  for (let i = 0; i < barTextBlocks.length; i++) {
+    assert(/textFormat\s*:\s*Text\.PlainText/.test(barTextBlocks[i].slice(0, 500)), `BarWidget.qml Text #${i + 1} missing Text.PlainText`);
+  }
+  const heroBlocks = panelCode.split(/\bPanelHero\s*\{/).slice(1);
+  assert(heroBlocks.length > 0, 'Panel.qml should contain PanelHero');
+  for (const hb of heroBlocks) {
+    assert(!/\biconText\s*:/.test(hb.slice(0, 600)), 'PanelHero must use iconComponent, never iconText');
+  }
+  assert(panelCode.includes('Hardware MAC:'), 'Panel.qml must display Hardware MAC');
+  console.log('  ✓ BarWidget.qml PlainText, PanelHero contract, and Hardware MAC display verified.');
+}
+
 console.log('\n=============================================================');
 console.log('All Omarchy Marketplace Security & Hardening checks PASSED! ✨');
 console.log('=============================================================\n');

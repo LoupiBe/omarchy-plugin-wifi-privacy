@@ -15,8 +15,14 @@ if [[ $EUID -ne 0 ]]; then
   exec sudo "$0" "$@"
 fi
 
-# Detect calling regular user if run via sudo
-TARGET_USER="${SUDO_USER:-$USER}"
+# Detect calling regular user if run via sudo or pkexec
+if [[ -n "${SUDO_USER:-}" ]]; then
+  TARGET_USER="$SUDO_USER"
+elif [[ -n "${PKEXEC_UID:-}" ]]; then
+  TARGET_USER=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+else
+  TARGET_USER="$USER"
+fi
 TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 
 echo "[1/5] Installing NetworkManager privacy configurations..."
@@ -25,9 +31,10 @@ cp -f "$SCRIPT_DIR/system/30-wifi-privacy.conf" /etc/NetworkManager/conf.d/30-wi
 chmod 644 /etc/NetworkManager/conf.d/30-wifi-privacy.conf
 
 echo "[2/5] Installing NetworkManager dispatcher hostname cloaking hook..."
-mkdir -p /etc/NetworkManager/dispatcher.d/pre-up.d
-cp -f "$SCRIPT_DIR/system/10-dhcp-hostname-privacy.sh" /etc/NetworkManager/dispatcher.d/pre-up.d/10-dhcp-hostname-privacy.sh
-chmod 755 /etc/NetworkManager/dispatcher.d/pre-up.d/10-dhcp-hostname-privacy.sh
+mkdir -p /etc/NetworkManager/dispatcher.d
+rm -f /etc/NetworkManager/dispatcher.d/pre-up.d/10-dhcp-hostname-privacy.sh
+cp -f "$SCRIPT_DIR/system/10-dhcp-hostname-privacy.sh" /etc/NetworkManager/dispatcher.d/10-dhcp-hostname-privacy.sh
+chmod 755 /etc/NetworkManager/dispatcher.d/10-dhcp-hostname-privacy.sh
 
 echo "[3/5] Hardening Avahi mDNS (disabling local network advertising)..."
 AVAHI_STATE_FILE="/etc/avahi/.wifi-privacy-avahi.state"
