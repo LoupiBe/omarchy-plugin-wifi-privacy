@@ -25,7 +25,7 @@ No separate setup script is required before running `install.sh` — all system 
 - 🛡️ **Per-Association MAC Randomization**: Automatically generates a completely fresh, randomized MAC address every time you connect or reconnect to untrusted Wi-Fi networks.
 - 🏷️ **Per-Association DHCP Hostname Rotation**: Silently suppresses hostname leaks (`dhcp-send-hostname=false`) on initial join, then automatically rotates a realistic consumer hostname (e.g. `LAPTOP-7F4K2A`) on every disconnect (`down` dispatcher event) so each subsequent connection gets a fresh identity before DHCP starts.
 - 🏠 **Trusted Network Preservation**: Maintains your permanent hardware MAC address and real hostname on designated trusted networks (e.g. home or office). Toggling trust updates the profile cleanly without dropping your active connection.
-- 🌐 **IPv6 Privacy Extensions (RFC 4941)**: Enables rotating temporary IPv6 addresses for outbound internet traffic so websites and CDNs cannot track your session.
+- 🌐 **IPv6 & DHCPv6 Hardening (RFC 4941 / RFC 7217)**: Enables rotating temporary IPv6 addresses (`ip6-privacy=2`), enforces `RFC 7217` (`stable-privacy`) SLAAC addressing without EUI-64 fallback, and binds DHCPv6 `DUID-LL` and `IAID` to the active MAC address instead of `/etc/machine-id` or interface names.
 - 🔕 **Silent Local Discovery (mDNS)**: Configures Avahi (`disable-publishing=yes`) to stop broadcasting your hostname to other devices on the local subnet.
 - 📊 **Dynamic Omarchy Bar Widget & Popup**: Status bar icon dynamically reflects protection state (protected, trusted, exposed alert, disconnected) and the popup displays both active and permanent hardware (`permaddr`) MACs.
 - 💻 **CLI Management Utility**: Fast, scriptable command-line tool (`omarchy-wifi-privacy`) for checking status, toggling trust, and rotating identities.
@@ -48,7 +48,7 @@ graph TD
     
     A --> E["Global Privacy Posture"]
     E --> E1["Wi-Fi Probe Scanning: Randomized MAC"]
-    E --> E2["IPv6: Temporary randomized addresses (RFC 4941)"]
+    E --> E2["IPv6 & DHCPv6: RFC 4941 temp + RFC 7217 SLAAC + DUID-LL & IAID bound to active MAC"]
     E --> E3["Avahi: disable-publishing=yes (mDNS Silent)"]
 ```
 

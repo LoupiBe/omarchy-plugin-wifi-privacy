@@ -10,6 +10,8 @@ SYS_NET_DIR="${SYS_NET_DIR:-/sys/class/net}"
 HOSTNAME_FILE="${HOSTNAME_FILE:-/etc/hostname}"
 WIFI_PRIVACY_CONF="${WIFI_PRIVACY_CONF:-/etc/NetworkManager/conf.d/30-wifi-privacy.conf}"
 AVAHI_CONF="${AVAHI_CONF:-/etc/avahi/avahi-daemon.conf}"
+NET_GUARD_BIN="${NET_GUARD_BIN:-/usr/local/bin/omarchy-net-guard}"
+PKEXEC_BIN="${PKEXEC_BIN:-/usr/bin/pkexec}"
 
 get_wifi_iface() {
   local iface
@@ -137,7 +139,8 @@ cmd_status() {
 
   local iface conn_name conn_uuid hw_mac current_mac
   local cloned_mac dhcp_host dhcp_send_host dhcp_display dhcp_tag real_host
-  local is_trusted is_mac_rand ipv6_temp avahi_hidden
+  local is_trusted is_mac_rand ipv6_temp ipv6_disabled avahi_hidden
+  local netguard_present killswitch_mode captive_remaining_sec lan_access
 
   iface=$(get_wifi_iface)
   real_host=$(head -n 1 "$HOSTNAME_FILE" 2>/dev/null || hostname 2>/dev/null || echo "unknown")
@@ -208,12 +211,40 @@ cmd_status() {
     dhcp_tag="[System Default]"
   fi
 
-  local tempaddr
+  local tempaddr disable_v6
+  disable_v6=$(timeout 2s sysctl -n "net.ipv6.conf.${iface}.disable_ipv6" 2>/dev/null || echo "0")
+  if [[ "$disable_v6" == "1" ]]; then
+    ipv6_disabled=true
+  else
+    ipv6_disabled=false
+  fi
+
   tempaddr=$(timeout 2s sysctl -n "net.ipv6.conf.${iface}.use_tempaddr" 2>/dev/null || echo "0")
-  if [[ "$tempaddr" == "2" ]]; then
+  if [[ "$tempaddr" == "2" && "$ipv6_disabled" == false ]]; then
     ipv6_temp=true
   else
     ipv6_temp=false
+  fi
+
+  netguard_present=false
+  killswitch_mode="NONE"
+  captive_remaining_sec=0
+  lan_access=false
+  if [[ -x "$NET_GUARD_BIN" ]]; then
+    local ng_json
+    ng_json=$(timeout 2s "$NET_GUARD_BIN" status --json 2>/dev/null | head -c 4096 || true)
+    if [[ -n "$ng_json" ]] && command -v jq >/dev/null 2>&1; then
+      local ng_parsed
+      ng_parsed=$(printf '%s' "$ng_json" | jq -r '[(.mode // "NONE"), ((.captive_remaining_sec // 0) | tostring), (if .lan_access then "true" else "false" end)] | @tsv' 2>/dev/null || true)
+      if [[ -n "$ng_parsed" ]]; then
+        netguard_present=true
+        IFS=$'\t' read -r killswitch_mode captive_remaining_sec lan_access <<<"$ng_parsed"
+        killswitch_mode="${killswitch_mode//[^A-Z_]/}"
+        [[ -n "$killswitch_mode" ]] || killswitch_mode="NONE"
+        [[ "$captive_remaining_sec" =~ ^[0-9]+$ ]] || captive_remaining_sec=0
+        [[ "$lan_access" == "true" ]] || lan_access=false
+      fi
+    fi
   fi
 
   if grep -qE "^\s*disable-publishing\s*=\s*yes" "$AVAHI_CONF" 2>/dev/null; then
@@ -242,8 +273,13 @@ cmd_status() {
   "is_trusted": ${is_trusted},
   "real_hostname": "${safe_real_host}",
   "dhcp_hostname": "${safe_dhcp_display}",
+  "ipv6_disabled": ${ipv6_disabled},
   "ipv6_tempaddr": ${ipv6_temp},
-  "avahi_hidden": ${avahi_hidden}
+  "avahi_hidden": ${avahi_hidden},
+  "netguard_present": ${netguard_present},
+  "killswitch_mode": "${killswitch_mode}",
+  "captive_remaining_sec": ${captive_remaining_sec},
+  "lan_access": ${lan_access}
 }
 EOF
   else
@@ -254,8 +290,12 @@ EOF
     echo "Active MAC:       $current_mac $([ "$is_mac_rand" = true ] && echo '[Randomized]' || echo '[Hardware Permanent]')"
     echo "Hardware MAC:     $hw_mac"
     echo "DHCP Hostname:    ${dhcp_display} ${dhcp_tag}"
-    echo "IPv6 Privacy:     $([ "$ipv6_temp" = true ] && echo 'Enabled (RFC 4941 temporary addresses)' || echo 'Disabled')"
+    echo "IPv6 Posture:     $([ "$ipv6_disabled" = true ] && echo 'Disabled (Hardened)' || ([ "$ipv6_temp" = true ] && echo 'Enabled (RFC 4941 temporary addresses)' || echo 'Disabled'))"
     echo "mDNS Broadcast:   $([ "$avahi_hidden" = true ] && echo 'Hidden (disable-publishing=yes)' || echo 'Active (advertising on LAN)')"
+    if [[ "$netguard_present" == true ]]; then
+      echo "Kill-Switch:      $killswitch_mode"
+      echo "Tailscale LAN:    $([ "$lan_access" = true ] && echo 'Allowed' || echo 'Blocked')"
+    fi
   fi
 }
 
@@ -329,6 +369,20 @@ cmd_randomize() {
   echo "Identity rotated successfully."
 }
 
+run_net_guard_action() {
+  local subcmd="$1"
+  shift || true
+  if [[ ! -x "$NET_GUARD_BIN" ]]; then
+    echo "Error: network guard helper not installed." >&2
+    return 1
+  fi
+  if [[ $EUID -eq 0 ]]; then
+    timeout 15s "$NET_GUARD_BIN" "$subcmd" "$@" </dev/null >/dev/null 2>&1
+  else
+    timeout 30s "$PKEXEC_BIN" "$NET_GUARD_BIN" "$subcmd" "$@" </dev/null >/dev/null 2>&1
+  fi
+}
+
 main() {
   # Bound total output lines (max 128) and bytes (max 8192)
   exec 1> >(head -n 128 | head -c 8192)
@@ -351,6 +405,18 @@ main() {
       shift || true
       cmd_randomize "$@"
       ;;
+    captive-portal)
+      shift || true
+      run_net_guard_action captive-portal "${1:-5}"
+      ;;
+    disable-killswitch)
+      shift || true
+      run_net_guard_action disable-killswitch
+      ;;
+    lock)
+      shift || true
+      run_net_guard_action lock
+      ;;
     help|--help|-h)
       cat <<USAGE
 Usage: omarchy-wifi-privacy <command> [arguments]
@@ -360,6 +426,9 @@ Commands:
   trust [SSID]          Mark current or specified Wi-Fi network as trusted (use hardware MAC)
   untrust [SSID]        Mark network as untrusted (random MAC + cloaked hostname)
   randomize             Force a fresh randomized MAC and cloaked hostname immediately
+  captive-portal [min]  Temporarily open Wi-Fi kill-switch for captive portal login (pkexec)
+  disable-killswitch    Disable Wi-Fi kill-switch until re-armed or network change (pkexec)
+  lock                  Re-arm Wi-Fi kill-switch immediately (pkexec)
 USAGE
       ;;
     *)

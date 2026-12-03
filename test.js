@@ -92,8 +92,13 @@ console.log('\n[Test 5] Testing valid JSON parsing with field sanitization...');
     is_trusted: false,
     real_hostname: 'desktop-host',
     dhcp_hostname: 'LAPTOP-7F4K2A',
-    ipv6_tempaddr: true,
-    avahi_hidden: true
+    ipv6_disabled: true,
+    ipv6_tempaddr: false,
+    avahi_hidden: true,
+    netguard_present: true,
+    killswitch_mode: 'CAPTIVE_PORTAL',
+    captive_remaining_sec: 185,
+    lan_access: false
   });
   const res = Model.parseStatus(validJson);
   assert.strictEqual(res.active, true);
@@ -103,8 +108,13 @@ console.log('\n[Test 5] Testing valid JSON parsing with field sanitization...');
   assert.strictEqual(res.current_mac, '02:00:00:00:00:02');
   assert.strictEqual(res.is_mac_randomized, true);
   assert.strictEqual(res.dhcp_hostname, 'LAPTOP-7F4K2A');
-  assert.strictEqual(res.ipv6_tempaddr, true);
+  assert.strictEqual(res.ipv6_disabled, true);
+  assert.strictEqual(res.ipv6_tempaddr, false);
   assert.strictEqual(res.avahi_hidden, true);
+  assert.strictEqual(res.netguard_present, true);
+  assert.strictEqual(res.killswitch_mode, 'CAPTIVE_PORTAL');
+  assert.strictEqual(res.captive_remaining_sec, 185);
+  assert.strictEqual(res.lan_access, false);
   console.log('  ✓ Valid JSON parsed with all fields sanitized and upper-cased MACs.');
 }
 
@@ -411,6 +421,184 @@ console.log('\n[Test 10] Verifying BarWidget.qml and Panel.qml QML safety contra
   }
   assert(panelCode.includes('Hardware MAC:'), 'Panel.qml must display Hardware MAC');
   console.log('  ✓ BarWidget.qml PlainText, PanelHero contract, and Hardware MAC display verified.');
+}
+
+// -------------------------------------------------------------
+// Test 11: IPv6 disabled & optional NET_GUARD_BIN integration
+// -------------------------------------------------------------
+console.log('\n[Test 11] Testing ipv6_disabled and optional NET_GUARD_BIN collector/actions...');
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wifi-privacy-ng-test-'));
+  try {
+    const cliPath = path.join(__dirname, 'bin', 'omarchy-wifi-privacy');
+    const sysNetDir = path.join(tmpDir, 'sys_net');
+    fs.mkdirSync(path.join(sysNetDir, 'wlan0'), { recursive: true });
+    fs.writeFileSync(path.join(sysNetDir, 'wlan0', 'address'), '02:00:00:00:00:02\n');
+    const hostFile = path.join(tmpDir, 'hostname');
+    fs.writeFileSync(hostFile, 'desktop-host\n');
+    const nmConf = path.join(tmpDir, '30-wifi-privacy.conf');
+    fs.writeFileSync(nmConf, 'ipv4.dhcp-send-hostname=false\n');
+    const avahiConf = path.join(tmpDir, 'avahi-daemon.conf');
+    fs.writeFileSync(avahiConf, '[publish]\ndisable-publishing=yes\n');
+    const fakeNg = path.join(tmpDir, 'fake-net-guard');
+    const fakePkexec = path.join(tmpDir, 'fake-pkexec');
+    const ngLog = path.join(tmpDir, 'ng.log');
+    fs.writeFileSync(fakeNg, `#!/bin/bash
+if [[ "$1" == "status" ]]; then
+  echo '{"mode":"ARMED","captive_remaining_sec":0,"lan_access":false}'
+else
+  echo "$*" >> "${ngLog}"
+fi
+`, { mode: 0o755 });
+    fs.writeFileSync(fakePkexec, `#!/bin/bash
+exec "$@"
+`, { mode: 0o755 });
+
+    const outDisabled = runBashHarness(`
+      timeout() { shift; "$@"; }
+      ethtool() { return 1; }
+      sysctl() {
+        if [[ "$*" == *"disable_ipv6"* ]]; then echo "1"
+        else echo "2"
+        fi
+      }
+      ip() { echo '3: wlan0: <UP> mtu 1500\\    link/ether 02:00:00:00:00:02 brd ff:ff:ff:ff:ff:ff permaddr aa:bb:cc:dd:ee:ff'; }
+      nmcli() {
+        if [[ "$*" == *"device status"* ]]; then echo "wlan0:wifi"
+        elif [[ "$*" == *"GENERAL.CONNECTION"* ]]; then echo "Public-Guest-WiFi"
+        elif [[ "$*" == *"GENERAL.CON-UUID"* ]]; then echo "11111111-2222-3333-4444-555555555555"
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then echo "random"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then echo "LAPTOP-9Z4K2M"
+        elif [[ "$*" == *"ipv4.dhcp-send-hostname"* ]]; then echo "1"
+        fi
+      }
+      source "${cliPath}"
+      cmd_status --json
+    `, {
+      SYS_NET_DIR: sysNetDir,
+      HOSTNAME_FILE: hostFile,
+      WIFI_PRIVACY_CONF: nmConf,
+      AVAHI_CONF: avahiConf,
+      NET_GUARD_BIN: fakeNg,
+      PKEXEC_BIN: fakePkexec
+    });
+    const parsedNg = JSON.parse(outDisabled);
+    assert.strictEqual(parsedNg.ipv6_disabled, true);
+    assert.strictEqual(parsedNg.ipv6_tempaddr, false);
+    assert.strictEqual(parsedNg.netguard_present, true);
+    assert.strictEqual(parsedNg.killswitch_mode, 'ARMED');
+    assert.strictEqual(parsedNg.lan_access, false);
+
+    // Without NET_GUARD_BIN present
+    const outAbsent = runBashHarness(`
+      timeout() { shift; "$@"; }
+      ethtool() { return 1; }
+      sysctl() { echo "0"; }
+      ip() { echo '3: wlan0: <UP> mtu 1500\\    link/ether 02:00:00:00:00:02 brd ff:ff:ff:ff:ff:ff permaddr aa:bb:cc:dd:ee:ff'; }
+      nmcli() {
+        if [[ "$*" == *"device status"* ]]; then echo "wlan0:wifi"
+        elif [[ "$*" == *"GENERAL.CONNECTION"* ]]; then echo "Public-Guest-WiFi"
+        elif [[ "$*" == *"GENERAL.CON-UUID"* ]]; then echo "11111111-2222-3333-4444-555555555555"
+        elif [[ "$*" == *"802-11-wireless.cloned-mac-address"* ]]; then echo "random"
+        elif [[ "$*" == *"ipv4.dhcp-hostname"* ]]; then echo "LAPTOP-9Z4K2M"
+        elif [[ "$*" == *"ipv4.dhcp-send-hostname"* ]]; then echo "1"
+        fi
+      }
+      source "${cliPath}"
+      cmd_status --json
+    `, {
+      SYS_NET_DIR: sysNetDir,
+      HOSTNAME_FILE: hostFile,
+      WIFI_PRIVACY_CONF: nmConf,
+      AVAHI_CONF: avahiConf,
+      NET_GUARD_BIN: path.join(tmpDir, 'nonexistent-guard')
+    });
+    const parsedAbsent = JSON.parse(outAbsent);
+    assert.strictEqual(parsedAbsent.netguard_present, false);
+    assert.strictEqual(parsedAbsent.killswitch_mode, 'NONE');
+
+    // Actions via pkexec wrapper
+    fs.writeFileSync(ngLog, '');
+    runBashHarness(`
+      timeout() { shift; "$@"; }
+      source "${cliPath}"
+      run_net_guard_action captive-portal 5
+      run_net_guard_action disable-killswitch
+      run_net_guard_action lock
+    `, {
+      SYS_NET_DIR: sysNetDir,
+      HOSTNAME_FILE: hostFile,
+      WIFI_PRIVACY_CONF: nmConf,
+      AVAHI_CONF: avahiConf,
+      NET_GUARD_BIN: fakeNg,
+      PKEXEC_BIN: fakePkexec
+    });
+    const actionLog = fs.readFileSync(ngLog, 'utf8');
+    assert(actionLog.includes('captive-portal 5'));
+    assert(actionLog.includes('disable-killswitch'));
+    assert(actionLog.includes('lock'));
+
+    console.log('  ✓ ipv6_disabled, optional NET_GUARD_BIN telemetry, and pkexec action delegation PASSED.');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// -------------------------------------------------------------
+// Test 12: NetworkManager Privacy Drop-In Configuration (30-wifi-privacy.conf)
+// -------------------------------------------------------------
+console.log('\n[Test 12] Verifying system/30-wifi-privacy.conf directives...');
+{
+  const confPath = path.join(__dirname, 'system', '30-wifi-privacy.conf');
+  const confContent = fs.readFileSync(confPath, 'utf8');
+
+  const sections = {};
+  let currentSection = null;
+  for (const rawLine of confContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      currentSection = line;
+      if (!sections[currentSection]) sections[currentSection] = [];
+      continue;
+    }
+    if (currentSection) {
+      sections[currentSection].push(line);
+    }
+  }
+
+  const expectedBySection = {
+    '[device-mac-randomization]': [
+      'wifi.scan-rand-mac-address=yes'
+    ],
+    '[connection-mac-randomization]': [
+      'wifi.cloned-mac-address=random',
+      'ethernet.cloned-mac-address=preserve'
+    ],
+    '[connection-privacy]': [
+      'ipv6.ip6-privacy=2',
+      'ipv6.addr-gen-mode=stable-privacy',
+      'ipv6.dhcp-duid=ll',
+      'ipv6.dhcp-iaid=mac',
+      'ipv4.dhcp-send-hostname=false',
+      'ipv6.dhcp-send-hostname=false'
+    ]
+  };
+
+  for (const [section, directives] of Object.entries(expectedBySection)) {
+    assert(
+      Array.isArray(sections[section]),
+      `30-wifi-privacy.conf must declare uncommented section header ${section}`
+    );
+    for (const directive of directives) {
+      assert(
+        sections[section].includes(directive),
+        `30-wifi-privacy.conf section ${section} must contain uncommented directive: ${directive}`
+      );
+    }
+  }
+
+  console.log('  ✓ system/30-wifi-privacy.conf sections and MAC/DHCP/IPv6 privacy directives verified.');
 }
 
 console.log('\n=============================================================');

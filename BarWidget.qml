@@ -56,7 +56,10 @@ BarWidget {
     useActiveColor: true
     activeColor: Commons.Color.urgent
     dimmed: !(root.privacyStatus && root.privacyStatus.active)
-    active: Boolean(root.privacyStatus && root.privacyStatus.active && !root.privacyStatus.is_trusted && !root.privacyStatus.is_mac_randomized)
+    active: Boolean(root.privacyStatus && root.privacyStatus.active && (
+      (!root.privacyStatus.is_trusted && !root.privacyStatus.is_mac_randomized) ||
+      (root.privacyStatus.netguard_present && (root.privacyStatus.killswitch_mode === "MANUAL_OFF" || root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL"))
+    ))
     text: {
       if (!root.privacyStatus || !root.privacyStatus.active) return "󰒃"
       if (root.privacyStatus.is_trusted) return "󰌾"
@@ -64,6 +67,12 @@ BarWidget {
     }
     tooltipText: {
       if (!root.privacyStatus || !root.privacyStatus.active) return "Wi-Fi Privacy: Disconnected"
+      if (root.privacyStatus.netguard_present && root.privacyStatus.killswitch_mode === "MANUAL_OFF") {
+        return "Wi-Fi Privacy: UNPROTECTED — Kill-Switch Disabled (" + root.privacyStatus.ssid + ")"
+      }
+      if (root.privacyStatus.netguard_present && root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL") {
+        return "Wi-Fi Privacy: Captive Portal Open (" + root.privacyStatus.ssid + ")"
+      }
       if (root.privacyStatus.is_trusted) {
         return root.privacyStatus.is_mac_randomized
           ? "Wi-Fi Privacy: Trusted (Random MAC until reconnect)"

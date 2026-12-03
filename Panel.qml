@@ -91,10 +91,10 @@ Panel {
     }
   }
 
-  // Deterministic watchdog timer for actions (12.0s deadline)
+  // Deterministic watchdog timer for actions (35.0s deadline to accommodate pkexec Polkit auth)
   Timer {
     id: actionWatchdog
-    interval: 12000
+    interval: 35000
     repeat: false
     running: false
     onTriggered: {
@@ -199,6 +199,41 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.display
                 color: root.foreground
+              }
+            }
+          }
+
+          // Urgent alert banner when kill-switch is disabled or captive portal is open on untrusted Wi-Fi
+          BorderSurface {
+            visible: Boolean(root.privacyStatus && root.privacyStatus.netguard_present && (root.privacyStatus.killswitch_mode === "MANUAL_OFF" || root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL"))
+            width: parent.width
+            implicitHeight: alertText.implicitHeight + Style.space(14)
+            radius: Style.cornerRadius
+            color: Style.selectedFillFor(root.foreground, Color.urgent)
+            borderSpec: Border.controlSpec("selected", root.foreground, Color.urgent)
+
+            Text {
+              id: alertText
+              textFormat: Text.PlainText
+              anchors.fill: parent
+              anchors.margins: Style.space(7)
+              wrapMode: Text.WordWrap
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              color: Color.urgent
+              text: {
+                if (!root.privacyStatus) return ""
+                if (root.privacyStatus.killswitch_mode === "MANUAL_OFF") {
+                  return "UNPROTECTED: Wi-Fi Kill-Switch is disabled — direct Internet bypass active."
+                }
+                if (root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL") {
+                  var secs = root.privacyStatus.captive_remaining_sec || 0
+                  var mins = Math.floor(secs / 60)
+                  var rem = secs % 60
+                  return "CAPTIVE PORTAL OPEN (" + mins + "m " + rem + "s remaining) — Re-lock once signed in."
+                }
+                return ""
               }
             }
           }
@@ -347,7 +382,7 @@ Panel {
               width: parent.width
               Text {
                 textFormat: Text.PlainText
-                text: "IPv6 Temporary Addr:"
+                text: "IPv6:"
                 color: Qt.darker(root.foreground, 1.4)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -355,7 +390,11 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 textFormat: Text.PlainText
-                text: root.privacyStatus && root.privacyStatus.ipv6_tempaddr ? "Active (RFC 4941)" : "Standard"
+                text: {
+                  if (!root.privacyStatus) return "--"
+                  if (root.privacyStatus.ipv6_disabled) return "Disabled (Hardened)"
+                  return root.privacyStatus.ipv6_tempaddr ? "Active (RFC 4941)" : "Standard"
+                }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -380,6 +419,58 @@ Panel {
                 font.pixelSize: Style.font.body
               }
             }
+
+            RowLayout {
+              width: parent.width
+              visible: Boolean(root.privacyStatus && root.privacyStatus.netguard_present)
+              Text {
+                textFormat: Text.PlainText
+                text: "Kill-Switch:"
+                color: Qt.darker(root.foreground, 1.4)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+              Item { Layout.fillWidth: true }
+              Text {
+                textFormat: Text.PlainText
+                text: {
+                  if (!root.privacyStatus) return "--"
+                  var m = root.privacyStatus.killswitch_mode
+                  if (m === "ARMED") return "Armed (VPN-Only)"
+                  if (m === "DISARMED") return "Disarmed (Trusted LAN)"
+                  if (m === "CAPTIVE_PORTAL") {
+                    var s = root.privacyStatus.captive_remaining_sec || 0
+                    return "Captive Portal (" + Math.floor(s / 60) + "m " + (s % 60) + "s)"
+                  }
+                  if (m === "MANUAL_OFF") return "Disabled (Unprotected)"
+                  return m || "--"
+                }
+                color: (root.privacyStatus && (root.privacyStatus.killswitch_mode === "MANUAL_OFF" || root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL")) ? Color.urgent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: Boolean(root.privacyStatus && (root.privacyStatus.killswitch_mode === "MANUAL_OFF" || root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL"))
+              }
+            }
+
+            RowLayout {
+              width: parent.width
+              visible: Boolean(root.privacyStatus && root.privacyStatus.netguard_present)
+              Text {
+                textFormat: Text.PlainText
+                text: "Tailscale LAN Access:"
+                color: Qt.darker(root.foreground, 1.4)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+              Item { Layout.fillWidth: true }
+              Text {
+                textFormat: Text.PlainText
+                text: root.privacyStatus && root.privacyStatus.lan_access ? "Allowed" : "Blocked"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
           }
 
           PanelSeparator { foreground: root.foreground }
@@ -388,6 +479,33 @@ Panel {
           Column {
             width: parent.width
             spacing: Style.space(8)
+
+            Button {
+              width: parent.width
+              visible: Boolean(root.privacyStatus && root.privacyStatus.netguard_present && root.privacyStatus.killswitch_mode === "ARMED")
+              text: "Open Captive Portal (5 min)"
+              iconText: "󰖟"
+              enabled: !root.actionRunning
+              onClicked: root.runCli("captive-portal")
+            }
+
+            Button {
+              width: parent.width
+              visible: Boolean(root.privacyStatus && root.privacyStatus.netguard_present && root.privacyStatus.killswitch_mode === "ARMED")
+              text: "Disable Kill-Switch (Unprotected)"
+              iconText: "󰦞"
+              enabled: !root.actionRunning
+              onClicked: root.runCli("disable-killswitch")
+            }
+
+            Button {
+              width: parent.width
+              visible: Boolean(root.privacyStatus && root.privacyStatus.netguard_present && (root.privacyStatus.killswitch_mode === "CAPTIVE_PORTAL" || root.privacyStatus.killswitch_mode === "MANUAL_OFF"))
+              text: "Re-arm Kill-Switch Now"
+              iconText: "󰒃"
+              enabled: !root.actionRunning
+              onClicked: root.runCli("lock")
+            }
 
             Button {
               width: parent.width

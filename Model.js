@@ -41,8 +41,13 @@ function defaultStatus() {
     is_trusted: false,
     real_hostname: "unknown",
     dhcp_hostname: "unknown",
+    ipv6_disabled: false,
     ipv6_tempaddr: false,
-    avahi_hidden: false
+    avahi_hidden: false,
+    netguard_present: false,
+    killswitch_mode: "NONE",
+    captive_remaining_sec: 0,
+    lan_access: false
   }
 }
 
@@ -84,8 +89,13 @@ function parseStatus(rawJson, previousState) {
       is_trusted: Boolean(parsed.is_trusted),
       real_hostname: sanitizeString(parsed.real_hostname, 64) || "unknown",
       dhcp_hostname: sanitizeString(parsed.dhcp_hostname, 64) || "unknown",
+      ipv6_disabled: Boolean(parsed.ipv6_disabled),
       ipv6_tempaddr: Boolean(parsed.ipv6_tempaddr),
-      avahi_hidden: Boolean(parsed.avahi_hidden)
+      avahi_hidden: Boolean(parsed.avahi_hidden),
+      netguard_present: Boolean(parsed.netguard_present),
+      killswitch_mode: sanitizeString(parsed.killswitch_mode, 32) || "NONE",
+      captive_remaining_sec: Math.max(0, Math.min(parseInt(parsed.captive_remaining_sec, 10) || 0, 86400)),
+      lan_access: Boolean(parsed.lan_access)
     }
   } catch (err) {
     console.warn("wifi-privacy: JSON parse failure:", err)
